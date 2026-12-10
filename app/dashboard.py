@@ -1087,6 +1087,18 @@ def add_overview_context_columns(df: pd.DataFrame, club_context: pd.DataFrame) -
     overview_df["Club / League"] = overview_df.apply(club_league_label, axis=1)
     return overview_df
 
+def build_watchlist_options(players: pd.DataFrame) -> dict:
+    """Map player IDs to labels that can be matched to the candidate table."""
+    labels = {}
+    distinct_players = players.dropna(subset=["player_id"]).drop_duplicates(subset=["player_id"])
+    for _, player in distinct_players.iterrows():
+        player_id = player["player_id"]
+        club_league = player["Club / League"]
+        position = player["position_group_raw"]
+        labels[player_id] = f"{player['name']} — {club_league} — {position} (ID {int(player_id)})"
+    return labels
+
+
 def build_overview_display_table(df: pd.DataFrame) -> pd.DataFrame:
     display_cols = [
         "name",
@@ -1656,20 +1668,39 @@ with tab_scouting:
     if df.empty:
         st.error("No scouting data found. Please run the pipeline first.")
     else:
-        if "watchlist_ids" not in st.session_state:
-            st.session_state["watchlist_ids"] = []
-            legacy_names = st.session_state.pop("watchlist", [])
-            if legacy_names:
-                legacy_players = df.loc[
-                    df["name"].isin(legacy_names), ["name", "player_id"]
-                ].drop_duplicates()
-                unique_matches = legacy_players.drop_duplicates(
-                    subset=["name"], keep=False
-                ).dropna(subset=["player_id"])
-                st.session_state["watchlist_ids"] = unique_matches["player_id"].drop_duplicates().tolist()
-                if len(unique_matches) < len(legacy_names):
-                    st.warning("Some saved players could not be identified by name. Add them again from the shortlist.")
-        watchlist_ids = st.session_state["watchlist_ids"]
+        watchlist_ids = st.session_state.setdefault("watchlist_ids", [])
+        legacy_names = st.session_state.get("watchlist", [])
+        if legacy_names:
+            st.markdown("#### Confirm Previously Saved Players")
+            legacy_players = df.loc[
+                df["name"].isin(legacy_names) & df["player_id"].notna()
+            ]
+            if not legacy_players.empty:
+                legacy_players = add_overview_context_columns(legacy_players, club_context_df)
+
+            for legacy_name in legacy_names:
+                matches = legacy_players.loc[legacy_players["name"] == legacy_name]
+                if matches.empty:
+                    st.info(f"{legacy_name} has no match in the current scouting data.")
+                    continue
+
+                options = build_watchlist_options(matches)
+                confirmed_id = st.selectbox(
+                    f"Choose the player saved as {legacy_name}",
+                    options=list(options),
+                    format_func=options.__getitem__,
+                    index=None,
+                    key=f"legacy_watchlist_player:{legacy_name}",
+                )
+                if st.button(
+                    "Confirm Saved Player",
+                    key=f"confirm_legacy_watchlist_player:{legacy_name}",
+                    disabled=confirmed_id is None,
+                ):
+                    if confirmed_id not in watchlist_ids:
+                        watchlist_ids.append(confirmed_id)
+                    legacy_names.remove(legacy_name)
+                    st.rerun()
 
         st.markdown("#### Candidate Filters")
         st.caption("Use these filters to narrow the undervalued shortlist before reviewing candidates.")
@@ -1839,17 +1870,11 @@ with tab_scouting:
 
             st.divider()
             st.markdown("#### ➕ Add to Watchlist")
-            watchlist_options = (
-                overview_df[["player_id", "name"]]
-                .dropna(subset=["player_id"])
-                .drop_duplicates(subset=["player_id"])
-                .set_index("player_id")["name"]
-                .to_dict()
-            )
+            watchlist_options = build_watchlist_options(overview_df)
             selected_watchlist_ids = st.multiselect(
                 "Select players to add to watchlist",
                 options=list(watchlist_options),
-                format_func=lambda player_id: f"{watchlist_options[player_id]} (ID {int(player_id)})",
+                format_func=watchlist_options.__getitem__,
                 key="watchlist_player_picker",
                 help="Players are saved for the current session only.",
             )
