@@ -1656,6 +1656,21 @@ with tab_scouting:
     if df.empty:
         st.error("No scouting data found. Please run the pipeline first.")
     else:
+        if "watchlist_ids" not in st.session_state:
+            st.session_state["watchlist_ids"] = []
+            legacy_names = st.session_state.pop("watchlist", [])
+            if legacy_names:
+                legacy_players = df.loc[
+                    df["name"].isin(legacy_names), ["name", "player_id"]
+                ].drop_duplicates()
+                unique_matches = legacy_players.drop_duplicates(
+                    subset=["name"], keep=False
+                ).dropna(subset=["player_id"])
+                st.session_state["watchlist_ids"] = unique_matches["player_id"].drop_duplicates().tolist()
+                if len(unique_matches) < len(legacy_names):
+                    st.warning("Some saved players could not be identified by name. Add them again from the shortlist.")
+        watchlist_ids = st.session_state["watchlist_ids"]
+
         st.markdown("#### Candidate Filters")
         st.caption("Use these filters to narrow the undervalued shortlist before reviewing candidates.")
 
@@ -1822,68 +1837,35 @@ with tab_scouting:
                     mime="text/csv",
                 )
 
-            # ── Phase 12: Session Watchlist ──────────────────────────────────
-            if "watchlist" not in st.session_state:
-                st.session_state["watchlist"] = []
-
             st.divider()
             st.markdown("#### ➕ Add to Watchlist")
-            _shortlist_names = overview_df["name"].dropna().tolist() if "name" in overview_df.columns else []
-            _selected_for_watchlist = st.multiselect(
+            watchlist_options = (
+                overview_df[["player_id", "name"]]
+                .dropna(subset=["player_id"])
+                .drop_duplicates(subset=["player_id"])
+                .set_index("player_id")["name"]
+                .to_dict()
+            )
+            selected_watchlist_ids = st.multiselect(
                 "Select players to add to watchlist",
-                options=_shortlist_names,
-                default=[],
-                key="watchlist_multiselect",
+                options=list(watchlist_options),
+                format_func=lambda player_id: f"{watchlist_options[player_id]} (ID {int(player_id)})",
+                key="watchlist_player_picker",
                 help="Players are saved for the current session only.",
             )
-            if st.button("Add Selected to Watchlist", key="btn_add_watchlist"):
-                _added = 0
-                for _pname in _selected_for_watchlist:
-                    if _pname not in st.session_state["watchlist"]:
-                        st.session_state["watchlist"].append(_pname)
-                        _added += 1
-                if _added:
-                    st.success(f"Added {_added} player(s) to watchlist.")
+
+            if st.button(
+                "Add Selected to Watchlist",
+                key="btn_add_watchlist",
+                disabled=not selected_watchlist_ids,
+            ):
+                new_ids = [player_id for player_id in selected_watchlist_ids if player_id not in watchlist_ids]
+                watchlist_ids.extend(new_ids)
+                if new_ids:
+                    st.success(f"Added {len(new_ids)} player(s) to watchlist.")
                 else:
                     st.info("Selected players are already in the watchlist.")
 
-            with st.expander(f"📌 My Watchlist ({len(st.session_state['watchlist'])} players)", expanded=False):
-                if not st.session_state["watchlist"]:
-                    st.info("Your watchlist is empty. Use the multiselect above to add players.")
-                else:
-                    _wl_names = st.session_state["watchlist"]
-                    _wl_df = df[df["name"].isin(_wl_names)].copy() if "name" in df.columns else pd.DataFrame()
-                    if not _wl_df.empty:
-                        _wl_display = add_overview_context_columns(_wl_df, club_context_df)
-                        _wl_table = build_overview_display_table(_wl_display)
-                        st.dataframe(_wl_table, width="stretch", hide_index=True, column_config=overview_column_config())
-                    else:
-                        st.write("Watchlisted players: " + ", ".join(_wl_names))
-
-                    _col_clear, _col_export = st.columns(2)
-                    with _col_clear:
-                        if st.button("🗑️ Clear Watchlist", key="btn_clear_watchlist"):
-                            st.session_state["watchlist"] = []
-                            st.rerun()
-                    with _col_export:
-                        if not _wl_df.empty:
-                            if _OPENPYXL_AVAILABLE:
-                                _wl_excel = build_shortlist_excel(_wl_display, active_filters={"Source": "Watchlist"})
-                                st.download_button(
-                                    label="💾 Export Watchlist (Excel)",
-                                    data=_wl_excel,
-                                    file_name="watchlist_export.xlsx",
-                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                    key="btn_export_watchlist",
-                                )
-                            else:
-                                st.download_button(
-                                    label="💾 Export Watchlist (CSV)",
-                                    data=add_download_context_columns(_wl_display).to_csv(index=False),
-                                    file_name="watchlist_export.csv",
-                                    mime="text/csv",
-                                    key="btn_export_watchlist_csv",
-                                )
             disclaimer_box(
                 "Statistical leads should be validated by professional human scouting. "
                 "The 'Key Stat' column shows the most relevant available metric per position "
@@ -1893,6 +1875,46 @@ with tab_scouting:
             )
         else:
             st.warning("Adjust filters to see candidates.")
+
+        with st.expander(f"📌 My Watchlist ({len(watchlist_ids)} players)", expanded=False):
+            if not watchlist_ids:
+                st.info("Your watchlist is empty. Use the multiselect above to add players.")
+            else:
+                _wl_df = df.loc[df["player_id"].isin(watchlist_ids)].drop_duplicates(
+                    subset=["player_id"]
+                )
+                if not _wl_df.empty:
+                    _wl_display = add_overview_context_columns(_wl_df, club_context_df)
+                    _wl_table = build_overview_display_table(_wl_display)
+                    _wl_table.insert(1, "Player ID", _wl_display["player_id"].to_numpy())
+                    st.dataframe(_wl_table, width="stretch", hide_index=True, column_config=overview_column_config())
+                else:
+                    st.info("Saved players are unavailable in the current scouting data.")
+
+                _col_clear, _col_export = st.columns(2)
+                with _col_clear:
+                    if st.button("🗑️ Clear Watchlist", key="btn_clear_watchlist"):
+                        watchlist_ids.clear()
+                        st.rerun()
+                with _col_export:
+                    if not _wl_df.empty:
+                        if _OPENPYXL_AVAILABLE:
+                            _wl_excel = build_shortlist_excel(_wl_display, active_filters={"Source": "Watchlist"})
+                            st.download_button(
+                                label="💾 Export Watchlist (Excel)",
+                                data=_wl_excel,
+                                file_name="watchlist_export.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                key="btn_export_watchlist",
+                            )
+                        else:
+                            st.download_button(
+                                label="💾 Export Watchlist (CSV)",
+                                data=add_download_context_columns(_wl_display).to_csv(index=False),
+                                file_name="watchlist_export.csv",
+                                mime="text/csv",
+                                key="btn_export_watchlist_csv",
+                            )
 
 
 # =========================
